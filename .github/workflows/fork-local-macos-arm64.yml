@@ -16,7 +16,7 @@ concurrency:
 jobs:
   build:
     if: github.repository == 'liusf1993/dbx'
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 120
     env:
       CARGO_INCREMENTAL: "0"
@@ -34,7 +34,7 @@ jobs:
       - name: Verify the reviewed source and architecture
         run: |
           test "$(git rev-parse HEAD)" = a52713f4bd6b6d42dd19ac78b7fccca92d62e144
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = x86_64
           df -h /
       - uses: pnpm/action-setup@v6
         with:
@@ -50,7 +50,7 @@ jobs:
           targets: aarch64-apple-darwin
       - uses: swatinem/rust-cache@v2
         with:
-          shared-key: fork-local-macos-arm64-16489
+          shared-key: fork-local-macos-arm64-16489-cross-intel
           cache-on-failure: true
           cache-targets: false
       - name: Build ad-hoc signed application bundle
@@ -71,6 +71,7 @@ jobs:
           {
             echo 'source=a52713f4bd6b6d42dd19ac78b7fccca92d62e144'
             echo 'target=aarch64-apple-darwin'
+            echo "host=$(uname -m)"
             echo 'signature=ad-hoc; not notarized'
             echo 'profile=release; LTO disabled; default features retained'
             rustc --version

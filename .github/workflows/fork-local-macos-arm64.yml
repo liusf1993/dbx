@@ -1,0 +1,85 @@
+name: Fork local macOS ARM64 build
+
+on:
+  push:
+    branches: [build/dbx-local-macos-arm64-16489]
+    paths:
+      - .github/workflows/fork-local-macos-arm64.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-local-macos-arm64-16489
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'liusf1993/dbx'
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+      # Preserve all application features, but avoid whole-program LTO on a
+      # fresh standard hosted runner for this local-testing artifact.
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
+      APPLE_SIGNING_IDENTITY: "-"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: a52713f4bd6b6d42dd19ac78b7fccca92d62e144
+          persist-credentials: false
+      - name: Verify the reviewed source and architecture
+        run: |
+          test "$(git rev-parse HEAD)" = a52713f4bd6b6d42dd19ac78b7fccca92d62e144
+          test "$(uname -m)" = arm64
+          df -h /
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.34.7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.23.4
+          cache: pnpm
+      - name: Install desktop frontend dependencies
+        run: pnpm --filter dbx... install --frozen-lockfile
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: aarch64-apple-darwin
+      - uses: swatinem/rust-cache@v2
+        with:
+          shared-key: fork-local-macos-arm64-16489
+          cache-on-failure: true
+          cache-targets: false
+      - name: Build ad-hoc signed application bundle
+        run: pnpm tauri build --target aarch64-apple-darwin --bundles app --config '{"bundle":{"createUpdaterArtifacts":false,"macOS":{"signingIdentity":"-"}}}'
+      - name: Verify and archive application
+        shell: bash
+        run: |
+          set -euo pipefail
+          app=target/aarch64-apple-darwin/release/bundle/macos/DBX.app
+          test -d "$app"
+          test "$(lipo -archs "$app/Contents/MacOS/dbx")" = arm64
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" | grep -Fx com.dbx.app
+          codesign --verify --deep --strict "$app"
+          mkdir -p "$RUNNER_TEMP/dbx-local-arm64"
+          tar -czf "$RUNNER_TEMP/dbx-local-arm64/DBX.app.tar.gz" -C "$(dirname "$app")" DBX.app
+          cd "$RUNNER_TEMP/dbx-local-arm64"
+          shasum -a 256 DBX.app.tar.gz > SHA256SUMS
+          {
+            echo 'source=a52713f4bd6b6d42dd19ac78b7fccca92d62e144'
+            echo 'target=aarch64-apple-darwin'
+            echo 'signature=ad-hoc; not notarized'
+            echo 'profile=release; LTO disabled; default features retained'
+            rustc --version
+            node --version
+            pnpm --version
+          } > build-info.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: DBX-macos-arm64-a52713f
+          path: ${{ runner.temp }}/dbx-local-arm64
+          if-no-files-found: error
+          retention-days: 7

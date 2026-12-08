@@ -62,3 +62,39 @@ describe("grid copy extractor saved locale parity", () => {
     }
   });
 });
+
+describe("Excel copy preset labels", () => {
+  it.each([
+    ["en", en],
+    ["zh-CN", zhCN],
+    ["zh-TW", zhTW],
+  ])("%s provides the Excel preset workflow copy", (name, locale) => {
+    const grid = (locale as { grid: Record<string, unknown> }).grid;
+    for (const key of [
+      "copyToExcel",
+      "copyExcelPresetConfigure",
+      "copyExcelPresetDescription",
+      "copyExcelPresetAdvancedHint",
+      "copyExcelPresetReplacementHint",
+      "copyExcelPresetSelectionMismatch",
+      "copyExcelPresetRulesLabel",
+      "copyExcelPresetRulesHint",
+      "copyExcelPresetOutputColumns",
+      "copyExcelPresetCalculatedColumn",
+      "copyExcelPresetSaveAndCopy",
+      "copyExcelPresetPreviewing",
+      "copyExcelPresetCopying",
+      "copyExcelPresetPreviewTruncated",
+      "copyExcelPresetRemove",
+      "copyExcelPresetRemoveFailed",
+      "copyExcelPresetSaveAfterCopyFailed",
+      "copyExcelPresetSelectionChanged",
+      "copyExcelPresetInvalidOutput",
+    ]) {
+      expect(grid[key], `${name}: grid.${key}`).toBeTypeOf("string");
+      expect(grid[key] as string).not.toHaveLength(0);
+    }
+    expect(grid.copyExcelPresetPreviewTruncated).toContain("{shown}");
+    expect(grid.copyExcelPresetPreviewTruncated).toContain("{total}");
+  });
+});

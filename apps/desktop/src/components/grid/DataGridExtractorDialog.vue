@@ -35,6 +35,7 @@ const props = defineProps<{
   visibleCopyExtractors: DataGridCopyExtractorId[];
   options: DataGridExtractorOptions;
   mode?: "configure" | "copy";
+  excelCopyPresetAvailable?: boolean;
   previewSessionKey?: number;
   items: Array<{ value: DataGridCopyPreference; label: string; disabled?: boolean }>;
   visibleItems: Array<{ value: DataGridCopyExtractorId; label: string; disabled?: boolean }>;
@@ -451,6 +452,7 @@ function handleFormatKeydown(event: KeyboardEvent, itemIndex: number) {
                 <div v-if="showSpreadsheetCalculatedColumns" class="space-y-2 rounded-md border p-2">
                   <Label :for="spreadsheetRulesId">{{ t("grid.copyExcelCalculatedColumns") }}</Label>
                   <p class="text-xs text-muted-foreground">{{ t("grid.copyExcelCalculatedColumnsHint") }}</p>
+                  <p v-if="excelCopyPresetAvailable" class="text-xs text-muted-foreground">{{ t("grid.copyExcelPresetAdvancedHint") }}</p>
                   <div class="space-y-1.5">
                     <Label :for="spreadsheetFirstRowId">{{ t("grid.copyExcelFormulaFirstRow") }}</Label>
                     <Input :id="spreadsheetFirstRowId" :model-value="spreadsheetFirstRow" inputmode="numeric" @update:model-value="spreadsheetFirstRow = String($event)" />

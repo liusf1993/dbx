@@ -1,7 +1,8 @@
 import { computed, ref } from "vue";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useDataGridExtractor } from "@/composables/useDataGridExtractor";
-import { DEFAULT_DATA_GRID_EXTRACTOR_OPTIONS, type DataGridExtractorOptions } from "@/lib/dataGrid/dataGridCopyExtractor";
+import { DATA_GRID_EXTRACTOR_PREVIEW_MAX_ROWS, DEFAULT_DATA_GRID_EXTRACTOR_OPTIONS, type DataGridExtractRequest, type DataGridExtractorOptions } from "@/lib/dataGrid/dataGridCopyExtractor";
+import type { SpreadsheetCopyPreset } from "@/lib/dataGrid/spreadsheetCalculatedColumns";
 import type { DataGridTableMeta } from "@/lib/dataGrid/dataGridSql";
 import type { DatabaseType } from "@/types/database";
 import { MONGO_DOCUMENT_GRID_NULL, mongoDocumentGridDisplayText, mongoDocumentGridEditorText, mongoDocumentGridExternalValue, mongoDocumentGridValue } from "@/lib/mongo/mongoDocumentValues";
@@ -190,6 +191,119 @@ describe("useDataGridExtractor includeDatabaseName payload", () => {
     expect((await state.previewWithPreference("tsv", DEFAULT_DATA_GRID_EXTRACTOR_OPTIONS, undefined, config)).text).toBe("=D3");
     expect(await state.copyWithPreference("tsv", DEFAULT_DATA_GRID_EXTRACTOR_OPTIONS, undefined, config)).toBe(true);
     expect(copyText).toHaveBeenCalledWith("=D3", undefined, undefined);
+  });
+
+  it("previews and copies an explicit Excel preset over nonempty columns without changing the normal TSV path", async () => {
+    const values = ["=D2", "=E2", 'note "quoted"\tmore\ntext'];
+    const copyText = vi.fn(async () => true);
+    const state = createState("mysql", undefined, undefined, false, { columns: ["configured", "ordinary", "note"], values, visible: [2, 0, 1], types: ["text", "text", "text"] }, { copyText });
+    const columns = state.spreadsheetCopyColumns()!;
+    expect(columns.map(({ resultIndex, displayName }) => [resultIndex, displayName])).toEqual([
+      [2, "note"],
+      [0, "configured"],
+      [1, "ordinary"],
+    ]);
+    const preset: SpreadsheetCopyPreset = { firstRow: "2", rules: "2: =D{row}", columns };
+    const output = { text: '"note ""quoted""\tmore\ntext"\t\t\'=E2', mimeType: "text/plain", fileExtension: "txt", rowCount: 1, columnCount: 3 };
+    mocks.extract.mockResolvedValue(output);
+
+    const preview = await state.previewWithExcelPreset(preset);
+    expect(preview.text).toBe('"note ""quoted""\tmore\ntext"\t=D2\t\'=E2');
+    expect(preview.mimeType).toBe("text/tab-separated-values");
+    expect(await state.copyWithExcelPreset(preset)).toBe(true);
+    expect(copyText).toHaveBeenCalledWith(preview.text, undefined, undefined);
+    for (const [actual] of mocks.extract.mock.calls) {
+      expect(actual).toMatchObject({ extractor: "dsv", rows: [[values[2], null, values[1]]], options: { dsv: { columnSeparator: "\t", headerPosition: "none", escapeFormulas: true } } });
+    }
+    expect(values).toEqual(["=D2", "=E2", 'note "quoted"\tmore\ntext']);
+
+    mocks.extract.mockResolvedValueOnce({ ...output, text: '"note ""quoted""\tmore\ntext"\t\'=D2\t\'=E2', mimeType: "text/tab-separated-values", fileExtension: "tsv" });
+    expect(await state.copyWithExtractor("tsv")).toBe(true);
+    expect(mocks.extract.mock.calls.at(-1)?.[0]).toMatchObject({ extractor: "tsv", rows: [[values[2], values[0], values[1]]] });
+    expect(copyText.mock.calls.at(-1)?.[1]).toEqual({ rows: [[values[2], values[0], values[1]]], header: undefined });
+  });
+
+  it("does not reuse a preset for reordered columns even when the displayed names are identical", async () => {
+    const visible = ref([0, 1]);
+    const copyText = vi.fn(async () => true);
+    const state = createState("mysql", undefined, undefined, false, { columns: ["same", "same"], values: ["one", "two"], visible: [0, 1], types: ["text", "text"] }, { visibleColumnIndexes: computed(() => visible.value), copyText });
+    const preset: SpreadsheetCopyPreset = { firstRow: "2", rules: "2: =A{row}", columns: state.spreadsheetCopyColumns()! };
+    visible.value = [1, 0];
+    expect(await state.copyWithExcelPreset(preset)).toBe(false);
+    await expect(state.previewWithExcelPreset(preset)).rejects.toThrow("grid.copyExcelPresetSelectionChanged");
+    expect(mocks.extract).not.toHaveBeenCalled();
+    expect(copyText).not.toHaveBeenCalled();
+  });
+
+  it("limits the preview but copies every selected row using sequential Excel destination rows", async () => {
+    const count = DATA_GRID_EXTRACTOR_PREVIEW_MAX_ROWS + 2;
+    const items = Array.from({ length: count }, (_, index) => ({ id: index + 1, data: [index + 1, "existing"], isDraft: false }));
+    const copyText = vi.fn(async () => true);
+    const state = createState(
+      "mysql",
+      undefined,
+      undefined,
+      false,
+      { columns: ["source", "target"], values: items[0]!.data, visible: [0, 1], types: ["int", "text"] },
+      {
+        copyText,
+        displayItems: computed(() => items),
+        allDisplayItems: computed(() => items),
+        selectedRowIds: ref(new Set(items.map((item) => item.id))),
+      },
+    );
+    const preset: SpreadsheetCopyPreset = { firstRow: "3", rules: "2: =A{row}", columns: state.spreadsheetCopyColumns()! };
+    mocks.extract.mockImplementation(async (request: DataGridExtractRequest) => ({
+      text: request.rows.map((row) => `${row[0]}\t`).join("\n"),
+      mimeType: "text/plain",
+      fileExtension: "txt",
+      rowCount: request.rows.length,
+      columnCount: 2,
+    }));
+    const preview = await state.previewWithExcelPreset(preset);
+    expect(preview).toMatchObject({ sourceRowCount: count, rowCount: DATA_GRID_EXTRACTOR_PREVIEW_MAX_ROWS, truncated: true });
+    expect(preview.text.split("\n")).toHaveLength(DATA_GRID_EXTRACTOR_PREVIEW_MAX_ROWS);
+    expect(await state.copyWithExcelPreset(preset)).toBe(true);
+    const copied = copyText.mock.calls.at(-1)![0] as string;
+    expect(copied.split("\n")).toHaveLength(count);
+    expect(copied.split("\n").at(-1)).toBe(`${count}\t=A${count + 2}`);
+    expect(mocks.extract.mock.calls.at(-1)?.[0].rows).toHaveLength(count);
+    expect(items.every((item) => item.data[1] === "existing")).toBe(true);
+  });
+
+  it("discards the copy target after source hydration and refuses a stale asynchronous Excel copy", async () => {
+    const copyText = vi.fn(async () => true);
+    const state = createState(
+      "mysql",
+      undefined,
+      undefined,
+      false,
+      { columns: ["other", "target"], values: ["preview", "preview target"], visible: [0, 1], types: ["text", "text"] },
+      {
+        copyText,
+        resolveSourceValues: vi.fn(
+          async () =>
+            new Map([
+              [
+                1,
+                new Map([
+                  [0, "full value"],
+                  [1, "full target"],
+                ]),
+              ],
+            ]),
+        ),
+      },
+    );
+    const preset: SpreadsheetCopyPreset = { firstRow: "2", rules: "2: =A{row}", columns: state.spreadsheetCopyColumns()! };
+    let current = true;
+    mocks.extract.mockImplementationOnce(async () => {
+      current = false;
+      return { text: "full value\t", mimeType: "text/plain", fileExtension: "txt", rowCount: 1, columnCount: 2 };
+    });
+    expect(await state.copyWithExcelPreset(preset, () => current)).toBe(false);
+    expect(mocks.extract.mock.calls[0]?.[0].rows).toEqual([["full value", null]]);
+    expect(copyText).not.toHaveBeenCalled();
   });
 
   it("keeps exact-decimal wire strings through native, editor, and raw pasteback paths", async () => {

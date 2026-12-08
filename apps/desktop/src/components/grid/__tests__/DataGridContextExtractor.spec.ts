@@ -7,6 +7,7 @@ import i18n from "@/i18n";
 import type { DatabaseType, QueryResult } from "@/types/database";
 import type { DataGridTableMeta } from "@/lib/dataGrid/dataGridSql";
 import { DATA_GRID_DEFAULT_VISIBLE_COPY_EXTRACTORS, DATA_GRID_EXTRACTOR_PREVIEW_MAX_ROWS } from "@/lib/dataGrid/dataGridCopyExtractor";
+import { loadSpreadsheetCopyPreset, removeSpreadsheetCopyPreset, saveSpreadsheetCopyPreset } from "@/lib/dataGrid/spreadsheetCopyPresetStorage";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
 const mocks = vi.hoisted(() => ({
@@ -146,7 +147,7 @@ function pasteGridCell(host: HTMLElement, value: string) {
   gridRoot.dispatchEvent(paste);
 }
 
-function mountGrid(initialResult = largeValueResult(), onReload?: () => void, databaseType: DatabaseType = "mysql", tableMeta?: DataGridTableMeta, columnLayoutScopeKey?: string, fullExportResult?: () => Promise<QueryResult>) {
+function mountGrid(initialResult = largeValueResult(), onReload?: () => void, databaseType: DatabaseType = "mysql", tableMeta?: DataGridTableMeta, columnLayoutScopeKey?: string, fullExportResult?: () => Promise<QueryResult>, excelCopyScopeKey?: string) {
   const result = shallowRef(markRaw(initialResult));
   const onExecuteSql = vi.fn().mockResolvedValue(undefined);
   const pinia = createPinia();
@@ -170,7 +171,8 @@ function mountGrid(initialResult = largeValueResult(), onReload?: () => void, da
                 connectionId: "connection-1",
                 database: "dbx",
                 ...(columnLayoutScopeKey ? { columnLayoutScopeKey } : {}),
-                context: fullExportResult ? "results" : "table-data",
+                context: fullExportResult || excelCopyScopeKey ? "results" : "table-data",
+                excelCopyScopeKey,
                 ...(fullExportResult ? { fullExportResult, pageLimit: 100 } : {}),
                 editable: true,
                 tableMeta: tableMeta ?? {
@@ -259,6 +261,29 @@ async function startEqualsFilter(host: HTMLElement) {
   contextMenuButton("Filter").dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
   await settle();
   contextMenuButton("Filter by This Value").click();
+}
+
+async function openWholeSelectionCopyMenu(host: HTMLElement, selectAll = true) {
+  await settle();
+  if (selectAll) selectAllHeader(host).click();
+  openContextMenu(selectAllHeader(host));
+  await settle();
+  contextMenuButton("Copy").dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+  await settle();
+}
+
+function excelDialogButton(label: string): HTMLButtonElement {
+  const button = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((candidate) => candidate.textContent?.trim() === label);
+  if (!button) throw new Error(`Excel copy dialog button not found: ${label}`);
+  return button;
+}
+
+async function fillExcelCopyRules(rules: string) {
+  const field = document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea');
+  if (!field) throw new Error("Excel copy rules field not found");
+  field.value = rules;
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
 }
 
 beforeEach(() => {
@@ -820,6 +845,185 @@ describe("DataGrid context menu target lifecycle", () => {
     expect(request.rows[0]?.[0]).toBe(1);
     expect(request.rows.at(-1)?.[0]).toBe(DATA_GRID_EXTRACTOR_PREVIEW_MAX_ROWS + 2);
     expect(settingsStore.editorSettings.dataGridCopyExtractor).toBe("smart");
+  });
+
+  it("configures a query's Excel preset from the Copy menu and reuses it directly after remounting", async () => {
+    const scope = "excel-preset-remount";
+    removeSpreadsheetCopyPreset(scope);
+    const query: QueryResult = {
+      columns: ["id", "payload"],
+      rows: [
+        [1, "=D2"],
+        [2, "previous value"],
+      ],
+      affected_rows: 0,
+      execution_time_ms: 0,
+    };
+    const grid = mountGrid(query, undefined, "mysql", undefined, undefined, undefined, scope);
+    await openWholeSelectionCopyMenu(grid.host);
+    contextMenuButton("Copy to Excel").click();
+    await settle();
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Configure Excel copy");
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("even if they contain values");
+    expect(excelDialogButton("Save preset & copy").disabled).toBe(true);
+    await fillExcelCopyRules("3: =A{row}");
+    expect(excelDialogButton("Save preset & copy").disabled).toBe(true);
+    await fillExcelCopyRules("2: =A{row}");
+    expect(excelDialogButton("Save preset & copy").disabled).toBe(false);
+
+    const canonical = { text: "1\t\n2\t", mimeType: "text/plain", fileExtension: "txt", rowCount: 2, columnCount: 2 };
+    mocks.extractDataGridSelection.mockResolvedValueOnce(canonical);
+    excelDialogButton("Preview (current selection)").click();
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"] pre')?.textContent).toBe("1\t=A2\n2\t=A3"));
+    expect(loadSpreadsheetCopyPreset(scope)).toBeUndefined();
+    mocks.extractDataGridSelection.mockResolvedValueOnce(canonical);
+    mocks.copyToClipboard.mockResolvedValueOnce(true);
+    excelDialogButton("Save preset & copy").click();
+    await vi.waitFor(() => expect(mocks.copyToClipboard).toHaveBeenCalledWith("1\t=A2\n2\t=A3"));
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull());
+    expect(loadSpreadsheetCopyPreset(scope)).toMatchObject({
+      firstRow: "2",
+      rules: "2: =A{row}",
+      columns: [
+        { resultIndex: 0, displayName: "id" },
+        { resultIndex: 1, displayName: "payload" },
+      ],
+    });
+    expect(mocks.extractDataGridSelection.mock.calls.at(-1)?.[0]).toMatchObject({
+      extractor: "dsv",
+      rows: [
+        [1, null],
+        [2, null],
+      ],
+      options: { dsv: { escapeFormulas: true } },
+    });
+    expect(query.rows).toEqual([
+      [1, "=D2"],
+      [2, "previous value"],
+    ]);
+    expect(grid.settingsStore.editorSettings.dataGridCopyExtractor).toBe("smart");
+    grid.unmount();
+
+    mocks.extractDataGridSelection.mockClear();
+    mocks.copyToClipboard.mockClear();
+    const reopened = mountGrid(
+      {
+        ...query,
+        rows: [
+          [5, "=D5"],
+          [6, "=D6"],
+        ],
+      },
+      undefined,
+      "mysql",
+      undefined,
+      undefined,
+      undefined,
+      scope,
+    );
+    await openWholeSelectionCopyMenu(reopened.host);
+    mocks.extractDataGridSelection.mockResolvedValueOnce({ ...canonical, text: "5\t\n6\t" });
+    mocks.copyToClipboard.mockResolvedValueOnce(true);
+    contextMenuButton("Copy to Excel").click();
+    await vi.waitFor(() => expect(mocks.copyToClipboard).toHaveBeenCalledWith("5\t=A2\n6\t=A3"));
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+    await openWholeSelectionCopyMenu(reopened.host, false);
+    mocks.extractDataGridSelection.mockResolvedValueOnce({ text: "5\t'=D5\n6\t'=D6", mimeType: "text/tab-separated-values", fileExtension: "tsv", rowCount: 2, columnCount: 2 });
+    mocks.copyToClipboard.mockResolvedValueOnce(true);
+    contextMenuButton("TSV").click();
+    await vi.waitFor(() => expect(mocks.copyToClipboard).toHaveBeenCalledWith("5\t'=D5\n6\t'=D6"));
+    expect(mocks.extractDataGridSelection.mock.calls.at(-1)?.[0]).toMatchObject({
+      extractor: "tsv",
+      rows: [
+        [5, "=D5"],
+        [6, "=D6"],
+      ],
+    });
+
+    await openWholeSelectionCopyMenu(reopened.host, false);
+    contextMenuButton("Configure Excel copy…").click();
+    await settle();
+    expect(document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')?.value).toBe("2: =A{row}");
+    excelDialogButton("Remove preset").click();
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull());
+    expect(loadSpreadsheetCopyPreset(scope)).toBeUndefined();
+  });
+
+  it("opens configuration instead of applying a query preset to a different column selection", async () => {
+    const scope = "excel-preset-wrong-selection";
+    const preset = {
+      firstRow: "2",
+      rules: "2: =A{row}",
+      columns: [
+        { resultIndex: 0, displayName: "id", sourceName: "id" },
+        { resultIndex: 1, displayName: "payload", sourceName: "payload" },
+      ],
+    };
+    expect(saveSpreadsheetCopyPreset(scope, preset)).toBe(true);
+    const { host } = mountGrid(hydratedResult(1, "=D2"), undefined, "mysql", undefined, undefined, undefined, scope);
+    await settle();
+    columnHeader(host, 1).click();
+    openContextMenu(gridCell(host));
+    await settle();
+    contextMenuButton("Copy").dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+    await settle();
+    contextMenuButton("Copy to Excel").click();
+    await settle();
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("different column selection");
+    expect(document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')?.value).toBe("");
+    expect(mocks.extractDataGridSelection).not.toHaveBeenCalled();
+    expect(mocks.copyToClipboard).not.toHaveBeenCalled();
+    expect(loadSpreadsheetCopyPreset(scope)).toEqual(preset);
+    removeSpreadsheetCopyPreset(scope);
+  });
+
+  it("does not write clipboard or save a new preset if the selected result changes during extraction", async () => {
+    const scope = "excel-preset-stale-dialog";
+    removeSpreadsheetCopyPreset(scope);
+    const pending = deferred<{ text: string; mimeType: string; fileExtension: string; rowCount: number; columnCount: number }>();
+    const { host, replaceResult } = mountGrid(hydratedResult(1, "old"), undefined, "mysql", undefined, undefined, undefined, scope);
+    await openWholeSelectionCopyMenu(host);
+    contextMenuButton("Copy to Excel").click();
+    await settle();
+    await fillExcelCopyRules("2: =A{row}");
+    mocks.extractDataGridSelection.mockReturnValueOnce(pending.promise);
+    excelDialogButton("Save preset & copy").click();
+    await vi.waitFor(() => expect(mocks.extractDataGridSelection).toHaveBeenCalledOnce());
+    replaceResult(hydratedResult(2, "new"));
+    await settle();
+    pending.resolve({ text: "1\t", mimeType: "text/plain", fileExtension: "txt", rowCount: 1, columnCount: 2 });
+    await settle();
+    expect(mocks.copyToClipboard).not.toHaveBeenCalled();
+    expect(loadSpreadsheetCopyPreset(scope)).toBeUndefined();
+    expect(document.querySelector('[role="dialog"] [role="alert"]')?.textContent).toContain("result or selection changed");
+  });
+
+  it("does not write a preset's one-click copy after the grid result is replaced", async () => {
+    const scope = "excel-preset-stale-one-click";
+    const preset = {
+      firstRow: "2",
+      rules: "2: =A{row}",
+      columns: [
+        { resultIndex: 0, displayName: "id", sourceName: "id" },
+        { resultIndex: 1, displayName: "payload", sourceName: "payload" },
+      ],
+    };
+    expect(saveSpreadsheetCopyPreset(scope, preset)).toBe(true);
+    const pending = deferred<{ text: string; mimeType: string; fileExtension: string; rowCount: number; columnCount: number }>();
+    const { host, replaceResult } = mountGrid(hydratedResult(1, "existing"), undefined, "mysql", undefined, undefined, undefined, scope);
+    await openWholeSelectionCopyMenu(host);
+    mocks.extractDataGridSelection.mockReturnValueOnce(pending.promise);
+    contextMenuButton("Copy to Excel").click();
+    await vi.waitFor(() => expect(mocks.extractDataGridSelection).toHaveBeenCalledOnce());
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    replaceResult(hydratedResult(2, "new"));
+    await settle();
+    pending.resolve({ text: "1\t", mimeType: "text/plain", fileExtension: "txt", rowCount: 1, columnCount: 2 });
+    await settle();
+    expect(mocks.copyToClipboard).not.toHaveBeenCalled();
+    expect(loadSpreadsheetCopyPreset(scope)).toEqual(preset);
+    removeSpreadsheetCopyPreset(scope);
   });
 
   it("does not write to the clipboard when the advanced-copy dialog closes during extraction", async () => {

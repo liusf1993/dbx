@@ -68,6 +68,7 @@ function mountDialog(preview = vi.fn(async () => result("initial")), open = fals
     options: normalizeDataGridExtractorOptions({}),
     items: [{ value: "smart", label: "SMART" }, ...DATA_GRID_COPY_EXTRACTOR_IDS.map((value) => ({ value, label: value.toUpperCase() }))],
     mode: "configure" as "configure" | "copy",
+    excelCopyPresetAvailable: false,
     canCopy: vi.fn(() => true),
     copy: vi.fn(async () => true),
     preview,
@@ -141,9 +142,11 @@ describe("extractor draft preview", () => {
     const { props, host, copy, preview, save } = mountDialog(undefined, true, "tsv");
     expect(host.querySelector("textarea")).toBeNull();
     props.mode = "copy";
+    props.excelCopyPresetAvailable = true;
     await nextTick();
     const rules = host.querySelector<HTMLTextAreaElement>("textarea");
     expect(rules).toBeTruthy();
+    expect(host.textContent).toContain("grid.copyExcelPresetAdvancedHint");
     const copyButton = [...host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "grid.copy")!;
     rules!.value = "invalid";
     rules!.dispatchEvent(new Event("input", { bubbles: true }));

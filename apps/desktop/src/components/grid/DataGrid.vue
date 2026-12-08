@@ -97,7 +97,9 @@ import DataGridSearchBar from "@/components/grid/DataGridSearchBar.vue";
 import DataGridToolbar from "@/components/grid/DataGridToolbar.vue";
 import DataGridVirtualRowIdentifier from "@/components/grid/DataGridVirtualRowIdentifier.vue";
 import DataGridExtractorDialog from "@/components/grid/DataGridExtractorDialog.vue";
-import type { SpreadsheetCalculatedColumns } from "@/lib/dataGrid/spreadsheetCalculatedColumns";
+import DataGridExcelCopyDialog from "@/components/grid/DataGridExcelCopyDialog.vue";
+import { spreadsheetCopyColumnsMatch, type SpreadsheetCalculatedColumns, type SpreadsheetCopyColumn, type SpreadsheetCopyPreset } from "@/lib/dataGrid/spreadsheetCalculatedColumns";
+import { loadSpreadsheetCopyPreset, removeSpreadsheetCopyPreset, saveSpreadsheetCopyPreset } from "@/lib/dataGrid/spreadsheetCopyPresetStorage";
 import DataGridColumnHeader from "@/components/grid/DataGridColumnHeader.vue";
 import { dataGridColumnSourceText } from "@/lib/dataGrid/columnSourceText";
 import { formatDataGridColumnMetadataForCopy } from "@/lib/dataGrid/dataGridColumnMetadataCopy";
@@ -645,6 +647,8 @@ type SortMenuValue = "local-asc" | "local-desc" | "database-asc" | "database-des
 interface DataGridProps {
   result: QueryResult;
   sql?: string;
+  /** Stable scope of the executed query (not the live editor text or result run). */
+  excelCopyScopeKey?: string;
   editable?: boolean;
   databaseType?: DatabaseType;
   connectionId?: string;
@@ -10562,6 +10566,9 @@ const {
   copyWithPreference,
   previewWithPreference,
   canCopyWithExtractor,
+  spreadsheetCopyColumns,
+  copyWithExcelPreset,
+  previewWithExcelPreset,
   exportWithExtractor,
   exportTransposedTabular,
   exportCsv,
@@ -10777,9 +10784,13 @@ function advancedCopySnapshot() {
   };
 }
 
-function isAdvancedCopySessionValid(session: number, binding: ReturnType<typeof advancedCopySnapshot>): boolean {
+function isCopySnapshotCurrent(binding: ReturnType<typeof advancedCopySnapshot>): boolean {
   const current = advancedCopySnapshot();
-  return advancedCopyOpen.value && session === advancedCopySession && current.result === binding.result && current.rows === binding.rows && current.columns === binding.columns && current.selection === binding.selection && current.generation === binding.generation;
+  return current.result === binding.result && current.rows === binding.rows && current.columns === binding.columns && current.selection === binding.selection && current.generation === binding.generation;
+}
+
+function isAdvancedCopySessionValid(session: number, binding: ReturnType<typeof advancedCopySnapshot>): boolean {
+  return advancedCopyOpen.value && session === advancedCopySession && isCopySnapshotCurrent(binding);
 }
 
 function openAdvancedCopy() {
@@ -10822,6 +10833,115 @@ async function previewAdvancedCopy(preference: DataGridCopyPreference, extractor
   if (!isValid()) throw new Error(t("grid.copyExtractorSelectionChanged"));
   return preview;
 }
+
+interface ExcelCopyBinding {
+  scopeKey: string;
+  columns: SpreadsheetCopyColumn[];
+  snapshot: ReturnType<typeof advancedCopySnapshot>;
+  visibleRows: RowItem[];
+  visibleIndexes: number[];
+  lifecycle: number;
+}
+
+const excelCopyDialogOpen = ref(false);
+const excelCopyBinding = shallowRef<ExcelCopyBinding>();
+const excelCopySavedPreset = shallowRef<SpreadsheetCopyPreset>();
+const excelCopyBusy = ref(false);
+const canCopyToExcel = computed(() => !!props.excelCopyScopeKey && !gridSurfaceBusy.value && !excelCopyBusy.value && !!spreadsheetCopyColumns()?.length);
+const excelCopySelectionValid = computed(() => !!excelCopyBinding.value && isExcelCopyBindingCurrent(excelCopyBinding.value));
+const matchingExcelCopyPreset = computed(() => {
+  const saved = excelCopySavedPreset.value;
+  const binding = excelCopyBinding.value;
+  return saved && binding && spreadsheetCopyColumnsMatch(saved.columns, binding.columns) ? saved : undefined;
+});
+
+function captureExcelCopyBinding(): ExcelCopyBinding | undefined {
+  const scopeKey = props.excelCopyScopeKey;
+  if (!scopeKey || !gridClipboardActive || gridSurfaceBusy.value || excelCopyBusy.value) return undefined;
+  const columns = spreadsheetCopyColumns();
+  if (!columns?.length) return undefined;
+  return { scopeKey, columns, snapshot: advancedCopySnapshot(), visibleRows: visibleDisplayItems.value, visibleIndexes: visibleColumnIndexes.value, lifecycle: gridClipboardLifecycle };
+}
+
+function isExcelCopyBindingCurrent(binding: ExcelCopyBinding): boolean {
+  return (
+    gridClipboardActive && binding.lifecycle === gridClipboardLifecycle && !gridSurfaceBusy.value && props.excelCopyScopeKey === binding.scopeKey && isCopySnapshotCurrent(binding.snapshot) && visibleDisplayItems.value === binding.visibleRows && visibleColumnIndexes.value === binding.visibleIndexes
+  );
+}
+
+function showExcelCopyConfiguration(binding: ExcelCopyBinding, saved?: SpreadsheetCopyPreset) {
+  excelCopyBinding.value = binding;
+  excelCopySavedPreset.value = saved;
+  excelCopyDialogOpen.value = true;
+}
+
+function configureExcelCopy() {
+  const binding = captureExcelCopyBinding();
+  if (binding) showExcelCopyConfiguration(binding, loadSpreadsheetCopyPreset(binding.scopeKey));
+  else toast(t("grid.copyExtractorEmptySelection"), 5000);
+}
+
+async function copyToExcel() {
+  const binding = captureExcelCopyBinding();
+  if (!binding) {
+    toast(t("grid.copyExtractorEmptySelection"), 5000);
+    return;
+  }
+  const preset = loadSpreadsheetCopyPreset(binding.scopeKey);
+  if (!preset || !spreadsheetCopyColumnsMatch(preset.columns, binding.columns)) {
+    showExcelCopyConfiguration(binding, preset);
+    return;
+  }
+  const isValid = () => isExcelCopyBindingCurrent(binding);
+  excelCopyBusy.value = true;
+  try {
+    const copied = await copyWithExcelPreset(preset, isValid);
+    if (!copied && !isValid()) toast(t("grid.copyExtractorSelectionChanged"), 5000);
+  } finally {
+    excelCopyBusy.value = false;
+  }
+}
+
+async function previewExcelCopy(preset: SpreadsheetCopyPreset) {
+  const binding = excelCopyBinding.value;
+  const isValid = () => !!binding && excelCopyDialogOpen.value && excelCopyBinding.value === binding && isExcelCopyBindingCurrent(binding);
+  if (!isValid()) throw new Error(t("grid.copyExtractorSelectionChanged"));
+  const result = await previewWithExcelPreset(preset);
+  if (!isValid()) throw new Error(t("grid.copyExtractorSelectionChanged"));
+  return result;
+}
+
+async function saveAndCopyExcelPreset(preset: SpreadsheetCopyPreset): Promise<boolean> {
+  const binding = excelCopyBinding.value;
+  const isValid = () => !!binding && excelCopyDialogOpen.value && excelCopyBinding.value === binding && isExcelCopyBindingCurrent(binding);
+  if (!binding || !isValid()) throw new Error(t("grid.copyExtractorSelectionChanged"));
+  if (excelCopyBusy.value) return false;
+  excelCopyBusy.value = true;
+  try {
+    const copied = await copyWithExcelPreset(preset, isValid);
+    if (!isValid()) throw new Error(t("grid.copyExtractorSelectionChanged"));
+    if (!copied) return false;
+    if (!saveSpreadsheetCopyPreset(binding.scopeKey, preset)) throw new Error(t("grid.copyExcelPresetSaveAfterCopyFailed"));
+    return true;
+  } finally {
+    excelCopyBusy.value = false;
+  }
+}
+
+function clearExcelCopyPreset() {
+  const binding = excelCopyBinding.value;
+  if (!binding || !isExcelCopyBindingCurrent(binding)) throw new Error(t("grid.copyExtractorSelectionChanged"));
+  if (!removeSpreadsheetCopyPreset(binding.scopeKey)) throw new Error(t("grid.copyExcelPresetRemoveFailed"));
+  excelCopyDialogOpen.value = false;
+}
+
+watch(excelCopyDialogOpen, (open) => {
+  if (open) return;
+  excelCopyBinding.value = undefined;
+  excelCopySavedPreset.value = undefined;
+});
+onDeactivated(() => (excelCopyDialogOpen.value = false));
+onUnmounted(() => (excelCopyDialogOpen.value = false));
 
 const copyPreferenceMenuItems = computed(() =>
   DATA_GRID_DEFAULT_COPY_PREFERENCES.map((preference) => {
@@ -16213,6 +16333,12 @@ function copySubmenu(): ContextMenuItem {
       action: openAdvancedCopy,
       disabled: !copyPreferenceMenuItems.value.some((item) => !item.disabled && canCopyAdvancedFormat(item.value)),
     },
+    ...(props.excelCopyScopeKey
+      ? [
+          { label: t("grid.copyToExcel"), icon: FileSpreadsheet, action: () => void copyToExcel(), disabled: !canCopyToExcel.value },
+          { label: t("grid.copyExcelPresetConfigure"), icon: Settings2, action: configureExcelCopy, disabled: !canCopyToExcel.value },
+        ]
+      : []),
     defaultCopyPreferenceContextItem(),
     { label: "", separator: true },
   ];
@@ -19179,6 +19305,7 @@ useUpdateBlocker(() => (hasPendingChanges.value || hasPendingDataEditorDraft.val
     <DataGridExtractorDialog
       v-model:open="advancedCopyOpen"
       mode="copy"
+      :excel-copy-preset-available="!!props.excelCopyScopeKey"
       :preference="selectedCopyPreference"
       :source-table-name="props.tableMeta?.tableName"
       :database-type="props.databaseType"
@@ -19190,6 +19317,17 @@ useUpdateBlocker(() => (hasPendingChanges.value || hasPendingDataEditorDraft.val
       :preview-session-key="advancedCopyGeneration"
       :can-copy="canCopyAdvancedFormat"
       :copy="copyAdvancedFormat"
+    />
+    <DataGridExcelCopyDialog
+      v-if="excelCopyBinding"
+      v-model:open="excelCopyDialogOpen"
+      :columns="excelCopyBinding.columns"
+      :preset="matchingExcelCopyPreset"
+      :has-saved-preset="!!excelCopySavedPreset"
+      :selection-valid="excelCopySelectionValid"
+      :preview="previewExcelCopy"
+      :save-and-copy="saveAndCopyExcelPreset"
+      :remove-preset="clearExcelCopyPreset"
     />
     <DataGridCopyColumnNamesDialog v-if="copyColumnNamesDialogMounted" v-model:open="copyColumnNamesDialogOpen" :column-names="copyColumnNamesDialogColumns" :database-type="resolvedDatabaseType" :column-comments="columnCommentMap" @copy="copyText" />
     <GridSnapshotDialog v-model:open="gridSnapshotOpen" :source="gridSnapshotSource" />

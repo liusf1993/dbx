@@ -7,6 +7,7 @@ import { defaultViewForResult } from "@/lib/query/queryResultDefaultView";
 import { extractNeo4jNodeCells, projectNeo4jNodeResult } from "@/lib/neo4j/neo4jNodeResult";
 import { useNeo4jNodeTableResult } from "@/composables/useNeo4jNodeTableResult";
 import type { DataGridExportSheet } from "@/composables/useDataGridExport";
+import { spreadsheetCopyQueryScopeKey } from "@/lib/dataGrid/spreadsheetCopyPresetStorage";
 import { extractGraphCells, graphPropertyFromUpdateResult, type GraphEdge, type GraphNode, type GraphProperty, type GraphResult } from "@/lib/graph/graphResult";
 import { graphAdapterForDatabase } from "@/lib/graph/graphAdapters";
 import { queryResultMessages } from "@/lib/query/queryResultMessages";
@@ -939,6 +940,19 @@ function loadQueryResultForTransfer(): Promise<QueryResult | undefined> {
 }
 const activeResultSql = computed(() => resultSqlForGrid(props.activeTab));
 const activeResultExportSql = computed(() => queryResultExecutionSql(props.activeTab));
+const activeResultExcelCopyScope = computed(() => {
+  const executionTarget = activeResultExecutionTarget.value;
+  return spreadsheetCopyQueryScopeKey({
+    connectionId: activeResultConnectionId.value,
+    catalog: executionTarget ? executionTarget.catalog : props.activeTab.catalog,
+    database: activeResultDatabase.value,
+    schema: executionTarget ? executionTarget.schema : props.activeTab.schema,
+    // Older cached results may lack their execution identity entirely. Do not
+    // bind a reusable copy preset to the unexecuted editor text in that case.
+    sql: props.activeTab.result?.sourceStatement || props.activeTab.resultBaseSql || props.activeTab.lastExecutedSql,
+    resultIndex: props.activeTab.activeResultIndex,
+  });
+});
 const activeResultSourceAnalysis = computed(() => analyzeEditableQuery(activeResultExportSql.value));
 const activeResultSourceTable = computed(() => {
   const analysis = activeResultSourceAnalysis.value;
@@ -3334,6 +3348,7 @@ defineExpose({
                 :database-sort-enabled="!hasNeo4jNodes"
                 :initial-order-by-input="activeTab.orderByInput"
                 :sql="activeResultSql"
+                :excel-copy-scope-key="activeResultExcelCopyScope"
                 :export-sql="activeResultExportSql"
                 :page-sql="activeTab.resultPageSql"
                 :loading="activeResultIsLoading"

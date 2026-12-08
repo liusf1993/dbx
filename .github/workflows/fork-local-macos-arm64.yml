@@ -29,11 +29,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: a52713f4bd6b6d42dd19ac78b7fccca92d62e144
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Verify the reviewed source and architecture
         run: |
-          test "$(git rev-parse HEAD)" = a52713f4bd6b6d42dd19ac78b7fccca92d62e144
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:apps/desktop)" = 6b15b00f8266a567cd5ddd1147aeddf66618aaf7
           test "$(uname -m)" = x86_64
           df -h /
       - uses: pnpm/action-setup@v6
@@ -69,7 +70,8 @@ jobs:
           cd "$RUNNER_TEMP/dbx-local-arm64"
           shasum -a 256 DBX.app.tar.gz > SHA256SUMS
           {
-            echo 'source=a52713f4bd6b6d42dd19ac78b7fccca92d62e144'
+            echo "source=$GITHUB_SHA"
+            echo 'desktop_tree=6b15b00f8266a567cd5ddd1147aeddf66618aaf7'
             echo 'target=aarch64-apple-darwin'
             echo "host=$(uname -m)"
             echo 'signature=ad-hoc; not notarized'
@@ -80,7 +82,7 @@ jobs:
           } > build-info.txt
       - uses: actions/upload-artifact@v7
         with:
-          name: DBX-macos-arm64-a52713f
+          name: DBX-macos-arm64-${{ github.sha }}
           path: ${{ runner.temp }}/dbx-local-arm64
           if-no-files-found: error
           retention-days: 7

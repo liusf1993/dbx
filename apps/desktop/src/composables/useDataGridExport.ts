@@ -1170,7 +1170,7 @@ export function useDataGridExport(options: UseDataGridExportOptions) {
     contextCell,
     contextSelectionIsSynthetic,
   };
-  const { extractWithExtractor, copyWithExtractor, copyWithPreference, previewWithExtractor, previewWithPreference, canCopyWithExtractor } = useDataGridExtractor(extractorConfig);
+  const { extractWithExtractor, copyWithExtractor, copyWithPreference, previewWithExtractor, previewWithPreference, canCopyWithExtractor, spreadsheetCopyColumns, copyWithExcelPreset, previewWithExcelPreset } = useDataGridExtractor(extractorConfig);
 
   // A separate, read-only selection describes Copy all without touching the
   // grid's cell/row selection or its right-click target. Use the same visible,
@@ -3228,6 +3228,9 @@ export function useDataGridExport(options: UseDataGridExportOptions) {
     previewWithExtractor,
     previewWithPreference,
     canCopyWithExtractor,
+    spreadsheetCopyColumns,
+    copyWithExcelPreset,
+    previewWithExcelPreset,
     exportWithExtractor,
     exportTransposedTabular,
     exportCsv,

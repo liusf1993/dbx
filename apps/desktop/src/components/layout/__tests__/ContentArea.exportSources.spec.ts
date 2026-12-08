@@ -4,18 +4,20 @@ import { createPinia, setActivePinia } from "pinia";
 import { createI18n } from "vue-i18n";
 import { afterEach, expect, it, vi } from "vitest";
 import type { QueryResult, QueryTab } from "@/types/database";
+import { spreadsheetCopyQueryScopeKey } from "@/lib/dataGrid/spreadsheetCopyPresetStorage";
 
-const mocks = vi.hoisted(() => ({ sheets: vi.fn(), selected: vi.fn() }));
+const mocks = vi.hoisted(() => ({ sheets: vi.fn(), selected: vi.fn(), excelCopyScopes: vi.fn() }));
 vi.mock("@/components/editor/QueryEditor.vue", () => ({ __esModule: true, default: { render: () => null } }));
 vi.mock("@/components/transfer/QueryResultTransferDialog.vue", () => ({ __esModule: true, default: { render: () => null } }));
 vi.mock("@/components/grid/DataGrid.vue", () => ({
   __esModule: true,
   default: defineComponent({
-    props: ["allExportResults"],
+    props: ["allExportResults", "excelCopyScopeKey"],
     setup(props, { expose }) {
       expose({ exportResultSheetsXlsx: mocks.selected });
       return () => {
         mocks.sheets(props.allExportResults);
+        mocks.excelCopyScopes(props.excelCopyScopeKey);
         return h("div");
       };
     },
@@ -81,4 +83,22 @@ it("binds all and selected workbook sheets to each original result rather than t
   expect(selected[0].result).toBe(tab.results![1]);
   selected[0].captureSourceValues();
   expect(capture).toHaveBeenCalledExactlyOnceWith("source-tab", tab.results![1]);
+
+  const firstScope = spreadsheetCopyQueryScopeKey({ connectionId: connection.id, database: "APP", sql: tab.results![0]!.sourceStatement, resultIndex: 0 });
+  expect(mocks.excelCopyScopes.mock.lastCall?.[0]).toBe(firstScope);
+  // Editing an unexecuted statement does not change the identity of the old
+  // result. Navigating to the other executed result does.
+  tab.sql = "SELECT * FROM another_table";
+  await nextTick();
+  expect(mocks.excelCopyScopes.mock.lastCall?.[0]).toBe(firstScope);
+  tab.activeResultIndex = 1;
+  tab.result = tab.results![1];
+  await vi.waitFor(() => expect(mocks.excelCopyScopes.mock.lastCall?.[0]).toBe(spreadsheetCopyQueryScopeKey({ connectionId: connection.id, database: "APP", sql: tab.results![1]!.sourceStatement, resultIndex: 1 })));
+  expect(mocks.excelCopyScopes.mock.lastCall?.[0]).not.toBe(firstScope);
+  tab.result = { ...tab.result!, sourceStatement: undefined };
+  tab.results![1] = tab.result;
+  tab.resultBaseSql = undefined;
+  tab.lastExecutedSql = undefined;
+  // A legacy result without executed SQL must not adopt the new editor text.
+  await vi.waitFor(() => expect(mocks.excelCopyScopes.mock.lastCall?.[0]).toBeUndefined());
 });

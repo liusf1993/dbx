@@ -23,7 +23,16 @@ import {
   type DataGridValueFormat,
   type DataGridSmartSingleColumnFormat,
 } from "@/lib/dataGrid/dataGridCopyExtractor";
-import { applySpreadsheetCalculatedColumns, type SpreadsheetCalculatedColumns } from "@/lib/dataGrid/spreadsheetCalculatedColumns";
+import {
+  applySpreadsheetCalculatedColumns,
+  applySpreadsheetCopyPreset,
+  prepareSpreadsheetCopyPreset,
+  spreadsheetCopyColumnsMatch,
+  SPREADSHEET_COPY_PRESET_OPTIONS,
+  type SpreadsheetCalculatedColumns,
+  type SpreadsheetCopyColumn,
+  type SpreadsheetCopyPreset,
+} from "@/lib/dataGrid/spreadsheetCalculatedColumns";
 import type { DataGridTableMeta } from "@/lib/dataGrid/dataGridSql";
 import { binaryCellClipboardText } from "@/lib/dataGrid/binaryCellDownload";
 import { formatError } from "@/lib/backend/errorUtils";
@@ -190,6 +199,36 @@ export function useDataGridExtractor(options: UseDataGridExtractorOptions) {
       return rows.length > 0 ? { columns: options.columns.value, rows } : null;
     }
     return options.hasCellSelection.value ? options.selectedCells.value : null;
+  }
+
+  /** Match the visible axes used by the tabular extractor without formatting its rows. */
+  function spreadsheetCopyColumns(): SpreadsheetCopyColumn[] | undefined {
+    if (hasUnsupportedDiscreteSelection.value || !canCopyWithExtractor("dsv", SPREADSHEET_COPY_PRESET_OPTIONS)) return undefined;
+    const visibleIndexes = options.visibleColumnIndexes.value;
+    const fullColumns = options.allColumns.value;
+    const sourceNames = options.allSourceColumns.value;
+    const candidateIndexes = options.hasRowSelection.value && options.selectedRowIds.value.size > 0 ? visibleIndexes : (options.selectedCellMatrix.value?.columnIndexes ?? []).map((index) => visibleIndexes[index] ?? index);
+    const indexes = dedupeColumnIndexes(candidateIndexes).filter((index) => index < fullColumns.length);
+    if (indexes.length === 0) return undefined;
+    return indexes.map((resultIndex) => ({
+      resultIndex,
+      displayName: fullColumns[resultIndex]!,
+      sourceName: sourceNames?.[resultIndex] ?? fullColumns[resultIndex]!,
+    }));
+  }
+
+  /** Recheck the actual compact request, including original (not compact) column ordinals. */
+  function spreadsheetRequestColumns(request: DataGridExtractRequest): SpreadsheetCopyColumn[] {
+    const source = requestSources.get(request);
+    if (!source) return [];
+    const columns: SpreadsheetCopyColumn[] = [];
+    for (const selectedIndex of request.selectedColumnIndexes) {
+      const column = request.columns[selectedIndex];
+      const resultIndex = column && source.sourceColumnIndexes[column.sourceIndex];
+      if (!column || resultIndex === undefined) return [];
+      columns.push({ resultIndex, displayName: column.displayName, sourceName: column.sourceName ?? column.displayName });
+    }
+    return columns;
   }
 
   function hasContextPredicateTarget(extractor: DataGridCopyExtractorId): boolean {
@@ -563,19 +602,46 @@ export function useDataGridExtractor(options: UseDataGridExtractorOptions) {
     maxRows?: number,
     fullResult?: QueryResult,
     transposedMarkdown?: TransposedMarkdownExport,
+    spreadsheetPreset?: SpreadsheetCopyPreset,
   ): Promise<ResolvedDataGridExtraction | null> {
     if (options.allowExtractor?.(extractor) === false) return null;
     const initialRequest = buildRequest(extractor, extractorOptions, fullResult, transposedMarkdown);
     if (!initialRequest) return null;
+    const presetColumns = spreadsheetPreset ? spreadsheetRequestColumns(initialRequest) : undefined;
+    if (spreadsheetPreset && (!presetColumns || !spreadsheetCopyColumnsMatch(spreadsheetPreset.columns, presetColumns))) throw new Error(t("grid.copyExcelPresetSelectionChanged"));
     const rowLimit = maxRows === undefined ? undefined : Math.min(initialRequest.rows.length, maxRows);
-    const request = fullResult ? initialRequest : await resolveRequestSourceValues(initialRequest, rowLimit);
+    let request = fullResult ? initialRequest : await resolveRequestSourceValues(initialRequest, rowLimit);
+    if (spreadsheetPreset) {
+      const prepared = prepareSpreadsheetCopyPreset(request, spreadsheetPreset, presetColumns!);
+      if (!prepared) throw new Error(t("grid.copyExcelPresetInvalidOutput"));
+      request = prepared;
+    }
     const mongoResult = await resolveMongoExtractorResult(extractor, request, rowLimit);
     const result = mongoResult ?? (await api.extractDataGridSelection(request));
     if (!result.text && !extractorAllowsEmptyOutput(extractor)) return null;
     return { initialRequest, request, result };
   }
 
-  async function copyWithExtractor(extractor: DataGridCopyExtractorId, extractorOptions: DataGridExtractorOptions = options.extractorOptions?.value ?? DEFAULT_DATA_GRID_EXTRACTOR_OPTIONS, isSessionValid?: () => boolean, calculatedColumns?: SpreadsheetCalculatedColumns): Promise<boolean> {
+  function renderCalculatedCopy(extraction: ResolvedDataGridExtraction, calculatedColumns?: SpreadsheetCalculatedColumns, spreadsheetPreset?: SpreadsheetCopyPreset): DataGridExtractResult {
+    const { request, result } = extraction;
+    if (spreadsheetPreset) {
+      const text = applySpreadsheetCopyPreset(request, result, spreadsheetPreset);
+      if (text === undefined) throw new Error(t("grid.copyExcelPresetInvalidOutput"));
+      return { ...result, text, mimeType: "text/tab-separated-values", fileExtension: "tsv" };
+    }
+    if (!calculatedColumns) return result;
+    const text = applySpreadsheetCalculatedColumns(request, result, calculatedColumns);
+    if (text === undefined) throw new Error(t("grid.copyExcelFormulaInvalidOutput"));
+    return { ...result, text };
+  }
+
+  async function copyWithExtractor(
+    extractor: DataGridCopyExtractorId,
+    extractorOptions: DataGridExtractorOptions = options.extractorOptions?.value ?? DEFAULT_DATA_GRID_EXTRACTOR_OPTIONS,
+    isSessionValid?: () => boolean,
+    calculatedColumns?: SpreadsheetCalculatedColumns,
+    spreadsheetPreset?: SpreadsheetCopyPreset,
+  ): Promise<boolean> {
     if (isSessionValid && !isSessionValid()) return false;
     if (hasUnsupportedDiscreteSelection.value && !hasContextPredicateTarget(extractor)) {
       toast(t("grid.copyExtractorUnsupportedSelection"), 5000);
@@ -583,17 +649,17 @@ export function useDataGridExtractor(options: UseDataGridExtractorOptions) {
     }
     if (!canCopyWithExtractor(extractor, extractorOptions)) return false;
     try {
-      const extraction = await extractWithExtractor(extractor, extractorOptions);
+      const extraction = await extractWithExtractor(extractor, extractorOptions, undefined, undefined, undefined, spreadsheetPreset);
       if (!extraction || (isSessionValid && !isSessionValid())) return false;
-      const { request, result } = extraction;
-      const text = calculatedColumns ? applySpreadsheetCalculatedColumns(request, result, calculatedColumns) : result.text;
-      if (text === undefined) throw new Error(t("grid.copyExcelFormulaInvalidOutput"));
+      const { request } = extraction;
+      const result = renderCalculatedCopy(extraction, calculatedColumns, spreadsheetPreset);
+      const { text } = result;
       // Derive the grid paste-back payload from the effective request schema so
       // hidden support columns, row headers, NULLs, tabs, and newlines keep the
       // same shape and values as the rendered raw text or TSV.
       const isGridTabularCopy = extractor === "raw" || extractor === "tsv" || extractor === "tsv-with-headers";
       const gridCopy =
-        isGridTabularCopy && !calculatedColumns
+        isGridTabularCopy && !calculatedColumns && !spreadsheetPreset
           ? (() => {
               const includeRowHeader = extractor !== "raw" && request.options.dsv.includeRowHeader;
               const rawRows = requestSources.get(request)?.rawRows ?? request.rows;
@@ -609,7 +675,7 @@ export function useDataGridExtractor(options: UseDataGridExtractorOptions) {
       if (isSessionValid && !isSessionValid()) return false;
       const copied = await options.copyText(text, gridCopy, extractor === "html" ? result.text : undefined);
       if (!copied) return false;
-      options.onCopied?.(calculatedColumns ? { ...result, text } : result);
+      options.onCopied?.(result);
       showWarnings(result.warnings, result.omittedColumns);
       const partialLoadInfo = options.partialLoadInfo?.value;
       // The hint counts the rows the grid holds, so it only describes copies of
@@ -626,15 +692,21 @@ export function useDataGridExtractor(options: UseDataGridExtractorOptions) {
     }
   }
 
-  async function previewWithExtractor(extractor: DataGridCopyExtractorId, extractorOptions: DataGridExtractorOptions, calculatedColumns?: SpreadsheetCalculatedColumns): Promise<DataGridExtractPreview> {
+  async function previewWithExtractor(extractor: DataGridCopyExtractorId, extractorOptions: DataGridExtractorOptions, calculatedColumns?: SpreadsheetCalculatedColumns, spreadsheetPreset?: SpreadsheetCopyPreset): Promise<DataGridExtractPreview> {
     if (hasUnsupportedDiscreteSelection.value && !hasContextPredicateTarget(extractor)) throw new Error(t("grid.copyExtractorUnsupportedSelection"));
-    const extraction = await extractWithExtractor(extractor, extractorOptions, DATA_GRID_EXTRACTOR_PREVIEW_MAX_ROWS);
+    const extraction = await extractWithExtractor(extractor, extractorOptions, DATA_GRID_EXTRACTOR_PREVIEW_MAX_ROWS, undefined, undefined, spreadsheetPreset);
     if (!extraction) throw new Error(t("grid.copyExtractorEmptySelection"));
-    const { initialRequest, request, result } = extraction;
-    const text = calculatedColumns ? applySpreadsheetCalculatedColumns(request, result, calculatedColumns) : result.text;
-    if (text === undefined) throw new Error(t("grid.copyExcelFormulaInvalidOutput"));
-    const sourceRowCount = initialRequest.rows.length;
-    return { ...result, text, sourceRowCount, truncated: sourceRowCount > result.rowCount };
+    const result = renderCalculatedCopy(extraction, calculatedColumns, spreadsheetPreset);
+    const sourceRowCount = extraction.initialRequest.rows.length;
+    return { ...result, sourceRowCount, truncated: sourceRowCount > result.rowCount };
+  }
+
+  function copyWithExcelPreset(preset: SpreadsheetCopyPreset, isSessionValid?: () => boolean): Promise<boolean> {
+    return copyWithExtractor("dsv", SPREADSHEET_COPY_PRESET_OPTIONS, isSessionValid, undefined, preset);
+  }
+
+  function previewWithExcelPreset(preset: SpreadsheetCopyPreset): Promise<DataGridExtractPreview> {
+    return previewWithExtractor("dsv", SPREADSHEET_COPY_PRESET_OPTIONS, undefined, preset);
   }
 
   async function copyWithPreference(preference: DataGridCopyPreference, extractorOptions: DataGridExtractorOptions = options.extractorOptions?.value ?? DEFAULT_DATA_GRID_EXTRACTOR_OPTIONS, isSessionValid?: () => boolean, calculatedColumns?: SpreadsheetCalculatedColumns): Promise<boolean> {
@@ -662,7 +734,7 @@ export function useDataGridExtractor(options: UseDataGridExtractorOptions) {
     }
   }
 
-  return { extractWithExtractor, copyWithExtractor, copyWithPreference, previewWithExtractor, previewWithPreference, canCopyWithExtractor };
+  return { extractWithExtractor, copyWithExtractor, copyWithPreference, previewWithExtractor, previewWithPreference, canCopyWithExtractor, spreadsheetCopyColumns, copyWithExcelPreset, previewWithExcelPreset };
 }
 
 function extractorAllowsEmptyOutput(extractor: DataGridCopyExtractorId): boolean {
